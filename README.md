@@ -238,3 +238,7 @@ pod/gvisor-smoke-test created
 - gVisor Docker in gVisor: https://gvisor.dev/docs/tutorials/docker-in-gvisor/
 - gVisor Performance Guide: https://gvisor.dev/docs/architecture_guide/performance/
 - gVisor Networking Guide: https://gvisor.dev/docs/user_guide/networking/
+
+## License
+
+Apache License 2.0. See `LICENSE`.
