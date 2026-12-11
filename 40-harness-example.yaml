@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opencode-harness
+  labels:
+    app: opencode-harness
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: opencode-harness
+  template:
+    metadata:
+      labels:
+        app: opencode-harness
+    spec:
+      runtimeClassName: gvisor
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: opencode
+          # Replace with your administrator-built OpenCode v2.4.1 image tag or digest.
+          image: registry.example.internal/platform/opencode-harness:2.4.1
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: NAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-nai-api-key
+                  key: NAI_API_KEY
+            - name: HOME
+              value: /home/opencode
+            - name: TMPDIR
+              value: /tmp
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          volumeMounts:
+            - name: managed-config
+              mountPath: /etc/opencode
+              readOnly: true
+            - name: workspace
+              mountPath: /workspace
+            - name: home
+              mountPath: /home/opencode
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: managed-config
+          configMap:
+            name: opencode-managed-config
+        - name: workspace
+          emptyDir: {}
+        - name: home
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

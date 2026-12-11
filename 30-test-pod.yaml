@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gvisor-smoke-test
+  namespace: gvisor-system
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  containers:
+    - name: dmesg
+      image: docker.io/library/busybox:1.37.0
+      imagePullPolicy: IfNotPresent
+      command:
+        - dmesg
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL

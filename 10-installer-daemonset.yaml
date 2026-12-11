@@ -1,0 +1,215 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: gvisor-installer
+  namespace: gvisor-system
+  labels:
+    app: gvisor-installer
+spec:
+  selector:
+    matchLabels:
+      app: gvisor-installer
+  template:
+    metadata:
+      labels:
+        app: gvisor-installer
+    spec:
+      hostPID: true
+      nodeSelector:
+        sandbox.nutanix.io/gvisor: "true"
+      initContainers:
+        - name: install-gvisor
+          image: docker.io/library/alpine:3.21.3
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: true
+          env:
+            - name: GVISOR_VERSION
+              value: "20261207.3"
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              HOST_ROOT="/host"
+              HOST_BIN="${HOST_ROOT}/usr/local/bin"
+              HOST_CONFIG="${HOST_ROOT}/etc/containerd/config.toml"
+              BACKUP_CONFIG="${HOST_CONFIG}.gvisor-bak"
+              VERSION_STAMP="${HOST_BIN}/.gvisor-version"
+
+              WORKDIR="$(mktemp -d)"
+              trap 'rm -rf "${WORKDIR}"' EXIT
+
+              # 1. Install pinned gVisor release binaries (runsc, containerd-shim-runsc-v1, gvisor-bin/)
+              if [ -f "${VERSION_STAMP}" ] \
+                && [ "$(cat "${VERSION_STAMP}")" = "${GVISOR_VERSION}" ] \
+                && [ -x "${HOST_BIN}/runsc" ] \
+                && [ -x "${HOST_BIN}/containerd-shim-runsc-v1" ] \
+                && [ -d "${HOST_BIN}/gvisor-bin" ]; then
+                echo "gVisor ${GVISOR_VERSION} binaries already installed; skipping download."
+              else
+                ARCH="$(uname -m)"
+                case "${ARCH}" in
+                  x86_64|aarch64) ;;
+                  *)
+                    echo "Unsupported architecture: ${ARCH}" >&2
+                    exit 1
+                    ;;
+                esac
+
+                BASE_URL="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_VERSION}/${ARCH}"
+                echo "Downloading gVisor ${GVISOR_VERSION} (${ARCH}) from ${BASE_URL}..."
+                wget -q -O "${WORKDIR}/gvisor.tar.bz2" "${BASE_URL}/gvisor.tar.bz2"
+                wget -q -O "${WORKDIR}/gvisor.tar.bz2.sha512" "${BASE_URL}/gvisor.tar.bz2.sha512"
+
+                (cd "${WORKDIR}" && sha512sum -c gvisor.tar.bz2.sha512)
+
+                mkdir -p "${WORKDIR}/extract"
+                tar -xjf "${WORKDIR}/gvisor.tar.bz2" -C "${WORKDIR}/extract"
+
+                for required in runsc containerd-shim-runsc-v1; do
+                  if [ ! -f "${WORKDIR}/extract/${required}" ]; then
+                    echo "Expected binary ${required} missing from archive" >&2
+                    exit 1
+                  fi
+                done
+                if [ ! -d "${WORKDIR}/extract/gvisor-bin" ]; then
+                  echo "Expected gvisor-bin/ directory missing from archive" >&2
+                  exit 1
+                fi
+
+                chmod 0755 "${WORKDIR}/extract/runsc" "${WORKDIR}/extract/containerd-shim-runsc-v1" "${WORKDIR}/extract/gvisor-bin"
+                chmod 0755 "${WORKDIR}/extract/gvisor-bin/"*
+
+                mkdir -p "${HOST_BIN}"
+                cp "${WORKDIR}/extract/runsc" "${HOST_BIN}/runsc.new"
+                mv -f "${HOST_BIN}/runsc.new" "${HOST_BIN}/runsc"
+                cp "${WORKDIR}/extract/containerd-shim-runsc-v1" "${HOST_BIN}/containerd-shim-runsc-v1.new"
+                mv -f "${HOST_BIN}/containerd-shim-runsc-v1.new" "${HOST_BIN}/containerd-shim-runsc-v1"
+                rm -rf "${HOST_BIN}/gvisor-bin.new"
+                cp -a "${WORKDIR}/extract/gvisor-bin" "${HOST_BIN}/gvisor-bin.new"
+                rm -rf "${HOST_BIN}/gvisor-bin"
+                mv "${HOST_BIN}/gvisor-bin.new" "${HOST_BIN}/gvisor-bin"
+
+                printf '%s\n' "${GVISOR_VERSION}" > "${VERSION_STAMP}"
+                echo "Installed gVisor ${GVISOR_VERSION} to /usr/local/bin."
+              fi
+
+              # 2. Configure containerd 2.x runtime handler for runsc
+              if [ ! -f "${HOST_CONFIG}" ]; then
+                echo "Host containerd config not found at /etc/containerd/config.toml" >&2
+                exit 1
+              fi
+
+              IMPORTS_DIR="$(awk '
+                /^[[:space:]]*#/ { next }
+                /^[[:space:]]*imports[[:space:]]*=/ { in_imp = 1 }
+                in_imp {
+                  line = $0
+                  sub(/#.*/, "", line)
+                  while (match(line, /["'\'']\/[^"'\'']*["'\'']/)) {
+                    p = substr(line, RSTART + 1, RLENGTH - 2)
+                    if (p ~ /\*/) {
+                      sub(/\/[^\/]*\*[^\/]*$/, "", p)
+                      if (p ~ /^\//) { print p; exit }
+                    }
+                    line = substr(line, RSTART + RLENGTH)
+                  }
+                  if (line ~ /\]/) { in_imp = 0 }
+                }
+              ' "${HOST_CONFIG}")"
+
+              ROOT_VER="$(awk '
+                /^[[:space:]]*version[[:space:]]*=/ {
+                  sub(/#.*/, "", $0)
+                  gsub(/[^0-9]/, "", $3)
+                  print $3
+                  exit
+                }
+              ' "${HOST_CONFIG}")"
+
+              CONFIG_CHANGED=0
+              if [ -n "${IMPORTS_DIR}" ]; then
+                DROPIN_DIR="${HOST_ROOT}${IMPORTS_DIR}"
+                DROPIN_FILE="${DROPIN_DIR}/99-gvisor.toml"
+                mkdir -p "${DROPIN_DIR}"
+
+                if [ "${ROOT_VER}" = "2" ]; then
+                  cat > "${WORKDIR}/99-gvisor.toml" <<'EOF'
+              # Managed by gvisor-installer
+              version = 2
+
+              [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
+                runtime_type = "io.containerd.runsc.v1"
+              EOF
+                else
+                  cat > "${WORKDIR}/99-gvisor.toml" <<'EOF'
+              # Managed by gvisor-installer
+              version = 3
+
+              [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]
+                runtime_type = "io.containerd.runsc.v1"
+              EOF
+                fi
+
+                if [ ! -f "${DROPIN_FILE}" ] || ! cmp -s "${WORKDIR}/99-gvisor.toml" "${DROPIN_FILE}"; then
+                  cp "${WORKDIR}/99-gvisor.toml" "${DROPIN_FILE}"
+                  CONFIG_CHANGED=1
+                  echo "Wrote containerd drop-in ${IMPORTS_DIR}/99-gvisor.toml."
+                else
+                  echo "Containerd drop-in ${IMPORTS_DIR}/99-gvisor.toml already up to date."
+                fi
+              else
+                if grep -Eq '^[[:space:]]*\[plugins\.["'\'']io\.containerd\.(cri\.v1\.runtime|grpc\.v1\.cri)["'\'']\.containerd\.runtimes\.runsc\]' "${HOST_CONFIG}"; then
+                  echo "Containerd config /etc/containerd/config.toml already configures runsc."
+                else
+                  if [ ! -f "${BACKUP_CONFIG}" ]; then
+                    cp -a "${HOST_CONFIG}" "${BACKUP_CONFIG}"
+                    echo "Backed up /etc/containerd/config.toml to /etc/containerd/config.toml.gvisor-bak."
+                  fi
+                  if [ "${ROOT_VER}" = "2" ]; then
+                    cat >> "${HOST_CONFIG}" <<'EOF'
+
+              # Added by gvisor-installer
+              [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
+                runtime_type = "io.containerd.runsc.v1"
+              EOF
+                  else
+                    cat >> "${HOST_CONFIG}" <<'EOF'
+
+              # Added by gvisor-installer
+              [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]
+                runtime_type = "io.containerd.runsc.v1"
+              EOF
+                  fi
+                  CONFIG_CHANGED=1
+                  echo "Appended runsc runtime section (config version ${ROOT_VER:-3}) to /etc/containerd/config.toml."
+                fi
+              fi
+
+              # 3. Restart containerd once via host PID 1 only if config changed
+              if [ "${CONFIG_CHANGED}" -eq 1 ]; then
+                echo "Restarting host containerd via nsenter..."
+                nsenter -t 1 -m -u -i -n -- systemctl restart containerd
+              else
+                echo "Containerd configuration unchanged; skipping restart."
+              fi
+          volumeMounts:
+            - name: host-root
+              mountPath: /host
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+      volumes:
+        - name: host-root
+          hostPath:
+            path: /
+            type: Directory
