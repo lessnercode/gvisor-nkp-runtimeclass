@@ -1,23 +1,51 @@
-# gVisor (`runsc`) RuntimeClass for NKP 2.18 workers
+# gVisor (`runsc`) RuntimeClass for NKP workers
 
-Status: TESTING. Proven on a local kind cluster (Kubernetes 1.35, containerd 2.x) only. Not yet run on a real NKP 2.18 node.
+Status: TESTING. Verified on a local kind cluster (Kubernetes 1.35, containerd 2.x) and run on one real NKP 2.19.1 worker (Kubernetes 1.36.2, containerd 2.3.1, Rocky Linux 9.8, SELinux enforcing, Cilium 1.19.4) with the installer script unchanged; only the node label and a toleration were changed for a dedicated worker pool.
 
-This is a self-managed customization that NKP does not ship, validate or carry through upgrades. Nutanix supportability for running gVisor on NKP worker nodes is `[CHECK]`.
+Nutanix does not support gVisor on NKP. This is a self-managed customization that NKP does not ship, validate, or carry through upgrades.
 
 ## What it installs
 
 - `00-namespace.yaml`: creates namespace `gvisor-system` with `pod-security.kubernetes.io/enforce: privileged` for the node installer.
 - `10-installer-daemonset.yaml`: runs a privileged DaemonSet (`gvisor-installer`) only on nodes labelled `sandbox.nutanix.io/gvisor=true`. Its `initContainer` (`docker.io/library/alpine:3.21.3`) downloads pinned gVisor release `20261207.3` (`gvisor.tar.bz2` and `gvisor.tar.bz2.sha512`) from `https://storage.googleapis.com/gvisor/releases/release/20261207.3/<arch>`, verifies the SHA-512 checksum, and installs `runsc`, `containerd-shim-runsc-v1`, and `gvisor-bin/` into `/usr/local/bin` with mode `0755`. Since July 2026, gVisor ships `runsc`, `containerd-shim-runsc-v1`, and sidecar binaries under `gvisor-bin/` together in the release archive, and `runsc` expects `gvisor-bin/` alongside itself in a world-readable, world-executable location (`https://gvisor.dev/docs/user_guide/install/`).
 - Containerd 2.x configuration: registers `runtime_type = "io.containerd.runsc.v1"` under `[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]` for config `version = 3`, or under `[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]` when the root config declares `version = 2` (`https://gvisor.dev/docs/user_guide/containerd/quick_start/`). If `/etc/containerd/config.toml` declares a glob `imports` path, the installer writes `99-gvisor.toml` under that directory. Otherwise it backs up `/etc/containerd/config.toml` to `/etc/containerd/config.toml.gvisor-bak` once and appends the version-matched `runsc` runtime block. Re-running the installer makes no changes.
-- Restart and persistence: if the containerd config changed, the `initContainer` restarts `containerd` once via `nsenter -t 1 -m -u -i -n -- systemctl restart containerd`. A `registry.k8s.io/pause:3.10` container then keeps the pod running. In kind, any labelled node automatically receives the DaemonSet pod, while automatic reinstall on replacement nodes created during an NKP upgrade depends on NKP re-applying the `sandbox.nutanix.io/gvisor=true` node label `[CHECK]`.
+- Restart and persistence: if the containerd config changed, the `initContainer` restarts `containerd` once via `nsenter -t 1 -m -u -i -n -- systemctl restart containerd`. A `registry.k8s.io/pause:3.10` container then keeps the pod running. In kind, any labelled node automatically receives the DaemonSet pod. On NKP, automatic reinstall on replacement nodes created during an upgrade depends on the node pool re-applying the node label and has not been tested.
 - `20-runtimeclass.yaml`: creates `RuntimeClass` `gvisor` with `handler: runsc` and `scheduling.nodeSelector` set to `sandbox.nutanix.io/gvisor: "true"` (`https://gvisor.dev/docs/user_guide/quick_start/kubernetes/`).
 - `30-test-pod.yaml`: runs `dmesg` in `docker.io/library/busybox:1.37.0` with `runtimeClassName: gvisor`. Under gVisor, `dmesg` prints the gVisor boot banner (`https://gvisor.dev/docs/user_guide/containerd/quick_start/`).
 - `40-harness-example.yaml`: example OpenCode coding-harness Deployment using `runtimeClassName: gvisor`, non-root UID/GID `10001`, `allowPrivilegeEscalation: false`, all Linux capabilities dropped, read-only root filesystem with `emptyDir` scratch mounts, read-only `/etc/opencode` ConfigMap mount, and `NAI_API_KEY` injected from Secret `opencode-nai-api-key`.
 - `test-kind.sh`: local verification script that downloads `kind` and `kubectl` into `/tmp/claude-1000/gvisor-kind/`, creates a containerd 2.x kind cluster with two workers (one on kind's default `version = 2` append path and one migrated to `version = 3` with an `imports` drop-in directory), applies `00` through `30`, verifies the gVisor `dmesg` banner on both workers, restarts the DaemonSet to prove idempotency on both paths, and deletes the cluster on exit.
+- `examples/`: cleaned lab examples for a dedicated NKP worker pool (`examples/nkp-nodepool`), gVisor agent pods (`examples/agent-pod`), and AHV workspaces with Coder (`examples/coder-ahv`). See `examples/README.md`.
 
-## Label opt-in
+## Label opt-in and dedicated worker pool
 
-Only worker nodes carrying `sandbox.nutanix.io/gvisor=true` receive the installer DaemonSet and accept pods requesting `runtimeClassName: gvisor`. Unlabelled control-plane and workload nodes are not modified.
+Only worker nodes matching the installer `nodeSelector` receive the installer DaemonSet and accept pods requesting `runtimeClassName: gvisor`. Unlabelled control-plane and workload nodes are not modified.
+
+Applying the installer restarts `containerd` on each matched node. On NKP, use a dedicated tainted worker pool instead of labelling existing workers so platform and workload pods are not disrupted. See [examples/nkp-nodepool](examples/nkp-nodepool) for an NKPCluster worker pool patch (`nodepool.json`) and a read-only containerd merge check (`precheck-pod.yaml`).
+
+When using the dedicated worker pool (label `node.cluster.x-k8s.io/gvisor: "true"` and taint `sandbox.nutanix.io/gvisor: "true":NoSchedule`), update the node selector and add a toleration in `10-installer-daemonset.yaml` and `20-runtimeclass.yaml`:
+
+In `10-installer-daemonset.yaml` under `spec.template.spec`:
+
+```yaml
+nodeSelector:
+  node.cluster.x-k8s.io/gvisor: "true"
+tolerations:
+  - key: sandbox.nutanix.io/gvisor
+    operator: Exists
+```
+
+In `20-runtimeclass.yaml` under `scheduling`:
+
+```yaml
+scheduling:
+  nodeSelector:
+    node.cluster.x-k8s.io/gvisor: "true"
+  tolerations:
+    - key: sandbox.nutanix.io/gvisor
+      operator: Exists
+```
+
+If you are labelling an existing non-critical worker directly instead of using a dedicated pool, apply the default label:
 
 ```sh
 kubectl label node <worker-node-name> sandbox.nutanix.io/gvisor=true
@@ -25,13 +53,13 @@ kubectl label node <worker-node-name> sandbox.nutanix.io/gvisor=true
 
 ## Apply
 
-1. Label the target worker nodes:
+1. Either create a dedicated tainted worker pool with [examples/nkp-nodepool](examples/nkp-nodepool) and apply the edits to files `10` and `20` above, or label the target worker node directly:
 
 ```sh
 kubectl label node <worker-node-name> sandbox.nutanix.io/gvisor=true
 ```
 
-2. Apply the namespace, installer DaemonSet, and RuntimeClass:
+2. Apply the namespace, installer DaemonSet, and RuntimeClass. Applying `10-installer-daemonset.yaml` restarts `containerd` on the matched node when the containerd config changes:
 
 ```sh
 kubectl apply -f 00-namespace.yaml
@@ -217,17 +245,23 @@ pod/gvisor-smoke-test created
 - Syscall and kernel compatibility gaps for build tools: gVisor implements a subset of the Linux syscall ABI and omits or partially implements several kernel subsystems. In-sandbox cgroups track accounting but do not enforce resource limits between processes inside the same sandbox, block device filesystems (`ext3`, `ext4`, `fat32`) cannot be mounted inside the sandbox, `io_uring` is disabled by default with limited support, `iptables` and `nftables` are only partially implemented, KVM cannot be used inside a sandbox, and custom hardware device files other than NVIDIA GPUs and TPUs are unsupported (`https://gvisor.dev/docs/user_guide/compatibility/`). Compilers, test runners, or container build tools that rely on those interfaces can fail under `runsc`.
 - Docker-in-Docker: standard Docker-in-Docker does not work under this default gVisor handler or under the non-root, capabilities-dropped harness pod profile. Running `dockerd` inside gVisor requires enabling raw and packet sockets via `runsc` flags (`--net-raw` and `--allow-packet-socket-write`), starting `dockerd` with `--iptables=false --ip6tables=false` (which breaks `docker run --expose`), and using either a `tmpfs` mount at `/var/lib/docker` or `--feature containerd-snapshotter=false` on Docker v29 (`https://gvisor.dev/docs/tutorials/docker-in-gvisor/`). Workloads that need Docker builds require the AHV VM desktop path or daemonless builders rather than DinD inside gVisor.
 - Performance overhead: the Sentry userspace kernel adds memory overhead and extra CPU cycles on every system call, and gVisor's userspace network stack (`netstack`) and filesystem interception add latency and reduce throughput on syscall-heavy, I/O-heavy, or network-heavy workloads compared to native `runc` containers (`https://gvisor.dev/docs/architecture_guide/performance/`).
-- Flow CNI compatibility with `runsc` networking `[CHECK]`: gVisor's `netstack` handles TCP/IP inside the Sentry and writes link-layer packets directly to the virtual interface created in the pod network namespace (`https://gvisor.dev/docs/user_guide/networking/`). Nothing in the repository or Nutanix documentation confirms whether Nutanix Flow CNI and FNS Next-Gen interoperate with `runsc` `netstack` `[CHECK]`.
+- Flow CNI compatibility with `runsc` networking: gVisor's `netstack` handles TCP/IP inside the Sentry and writes link-layer packets directly to the virtual interface created in the pod network namespace (`https://gvisor.dev/docs/user_guide/networking/`). The NKP 2.19.1 lab ran Cilium 1.19.4, not Flow CNI, so Nutanix Flow CNI and FNS Next-Gen interoperation with `runsc` `netstack` is untested.
 
-## What still needs proving on a real NKP 2.18 node
+## Checked on NKP 2.19.1
 
-- Containerd configuration path on NKP 2.18 workers, assumed here to be `/etc/containerd/config.toml` `[CHECK]`.
-- Whether NKP 2.18's containerd 2.1.6 configuration includes an `imports` drop-in directory and which config schema `version` it uses `[CHECK]`.
-- Whether an NKP 2.18 immutable OS worker image allows writing `runsc`, `containerd-shim-runsc-v1`, and `gvisor-bin/` into `/usr/local/bin` `[CHECK]`.
-- Whether `containerd.service` on NKP 2.18 workers includes `/usr/local/bin` in `PATH` or runs `containerd` from `/usr/local/bin` so containerd resolves `containerd-shim-runsc-v1` (`https://gvisor.dev/docs/user_guide/containerd/quick_start/`) `[CHECK]`.
-- Whether NKP node pool configuration re-applies `sandbox.nutanix.io/gvisor=true` to replacement worker nodes created during upgrades so the installer DaemonSet schedules automatically `[CHECK]`.
-- Flow CNI and FNS Next-Gen pod networking behavior with `runsc` `netstack` `[CHECK]`.
-- Nutanix supportability of a self-managed `runsc` RuntimeClass on NKP 2.18 `[CHECK]`.
+Checked on one dedicated NKP 2.19.1 worker (Kubernetes 1.36.2, containerd 2.3.1, Rocky Linux 9.8, SELinux enforcing, Cilium 1.19.4) with gVisor release `20261207.3`:
+
+- Containerd config path is `/etc/containerd/config.toml`.
+- Containerd config is `version = 3` with `conf.d/*.toml` imports, so the installer wrote `/etc/containerd/conf.d/99-gvisor.toml`.
+- `/usr/local/bin` is writable on the worker node image.
+- `containerd` found `containerd-shim-runsc-v1` in `/usr/local/bin`, and gVisor pods started with kernel `4.19.0-gvisor` and the gVisor `dmesg` banner.
+- Pod networking and a deny-all Kubernetes `NetworkPolicy` worked with Cilium 1.19.4.
+
+## Not checked
+
+- NKP 2.18.
+- Nutanix Flow CNI.
+- The node label returning on a replacement node after an NKP upgrade.
 
 ## References
 

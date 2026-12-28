@@ -1,0 +1,64 @@
+[
+  {
+    "op": "add",
+    "path": "/spec/capiCluster/topology/workers/machineDeployments/-",
+    "value": {
+      "class": "default-worker",
+      "name": "gvisor-workers",
+      "replicas": 1,
+      "metadata": {
+        "labels": {
+          "node.cluster.x-k8s.io/gvisor": "true"
+        }
+      },
+      "variables": {
+        "overrides": [
+          {
+            "name": "workerConfig",
+            "value": {
+              "nodeRegistration": {
+                "ignorePreflightErrors": [
+                  "SystemVerification"
+                ]
+              },
+              "taints": [
+                {
+                  "key": "sandbox.nutanix.io/gvisor",
+                  "value": "true",
+                  "effect": "NoSchedule"
+                }
+              ],
+              "nutanix": {
+                "machineDetails": {
+                  "bootType": "uefi",
+                  "cluster": {
+                    "name": "<NUTANIX_CLUSTER_NAME>",
+                    "type": "name"
+                  },
+                  "image": {
+                    "name": "<NKP_NODE_IMAGE_NAME>",
+                    "type": "name"
+                  },
+                  "memorySize": "16Gi",
+                  "project": {
+                    "name": "<NUTANIX_PROJECT_NAME>",
+                    "type": "name"
+                  },
+                  "subnets": [
+                    {
+                      "name": "<NUTANIX_SUBNET_NAME>",
+                      "type": "name"
+                    }
+                  ],
+                  "systemDiskSize": "80Gi",
+                  "vcpuSockets": 4,
+                  "vcpusPerSocket": 1
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+]

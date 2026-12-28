@@ -1,0 +1,36 @@
+# Coder Community on NKP, chart 2.40.4. Reuses the shared Traefik ingress and its default certificate.
+coder:
+  env:
+    - name: CODER_ACCESS_URL
+      value: "https://<CODER_HOSTNAME>"
+    - name: CODER_PG_CONNECTION_URL
+      valueFrom:
+        secretKeyRef:
+          name: coder-db-app
+          key: uri
+    - name: CODER_BLOCK_DIRECT
+      value: "true"
+    - name: CODER_TELEMETRY_ENABLE
+      value: "false"
+    - name: CODER_UPDATE_CHECK
+      value: "false"
+    - name: CODER_OAUTH2_GITHUB_DEFAULT_PROVIDER_ENABLE
+      value: "false"
+  serviceAccount:
+    workspacePerms: false # workspaces are AHV VMs, not pods
+    enableDeployments: false
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+  service:
+    type: ClusterIP
+  ingress:
+    enable: true
+    className: kommander-traefik
+    host: "<CODER_HOSTNAME>"
+    annotations:
+      traefik.ingress.kubernetes.io/router.entrypoints: websecure
+      traefik.ingress.kubernetes.io/router.tls: "true"

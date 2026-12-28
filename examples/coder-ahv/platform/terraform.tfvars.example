@@ -1,0 +1,11 @@
+endpoint = "<PRISM_CENTRAL_HOST>"
+insecure = false
+teams = {
+  team_a = { project_ext_id = "<PROJECT_EXT_ID>", vpc_ext_id = "<VPC_EXT_ID>" }
+}
+allowed = {
+  "Coder"      = { ip = "<CODER_IP>", tcp = [443], udp = [] }
+  "NAI server" = { ip = "<NAI_SERVER_IP>", tcp = [443], udp = [] }
+  "DNS"        = { ip = "<DNS_IP>", tcp = [53], udp = [53] }
+}
+policy_state = "MONITOR"

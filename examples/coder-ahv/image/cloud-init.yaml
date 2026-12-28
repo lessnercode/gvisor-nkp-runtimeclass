@@ -1,0 +1,21 @@
+#cloud-config
+# Bakes the workspace image: editor and agent tools are preinstalled so workspaces need no internet at start.
+package_update: true
+packages: [git, curl, jq, python3, nfs-common]
+runcmd:
+  - |
+    set -eux
+    exec >/var/log/coder-image-bake.log 2>&1
+    CS=4.151.0
+    curl -fsSL -o /tmp/cs.deb https://github.com/coder/code-server/releases/download/v$CS/code-server_${CS}_amd64.deb
+    dpkg -i /tmp/cs.deb
+    export HOME=/root
+    curl -fsSL https://opencode.ai/install -o /tmp/oc.sh
+    VERSION=2.4.2 bash /tmp/oc.sh
+    install -m 755 /root/.opencode/bin/opencode /usr/local/bin/opencode
+    code-server --version; opencode --version
+    rm -rf /tmp/cs.deb /tmp/oc.sh /root/.opencode; apt-get clean
+    touch /etc/coder-workspace-image
+    cloud-init clean --logs --machine-id --seed
+    sync
+    poweroff

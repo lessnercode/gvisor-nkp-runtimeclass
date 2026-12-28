@@ -1,0 +1,37 @@
+# Renders the merged containerd config with the gVisor drop-in, in a temp folder. Does not change or restart containerd.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: precheck
+  namespace: gvisor-demo
+spec:
+  nodeSelector:
+    node.cluster.x-k8s.io/gvisor: "true"
+  tolerations:
+    - key: sandbox.nutanix.io/gvisor
+      operator: Exists
+  restartPolicy: Never
+  activeDeadlineSeconds: 120
+  automountServiceAccountToken: false
+  containers:
+    - name: precheck
+      image: docker.io/library/busybox:1.37.0
+      securityContext:
+        privileged: true
+      volumeMounts:
+        - name: host
+          mountPath: /host
+      command: [sh, -c]
+      args:
+        - |
+          T=/host/tmp/gvisor-precheck; mkdir -p $T/conf.d; trap "rm -rf $T" EXIT
+          sed 's#/etc/containerd/conf.d#/tmp/gvisor-precheck/conf.d#' /host/etc/containerd/config.toml > $T/config.toml
+          chroot /host /usr/local/bin/containerd --config /tmp/gvisor-precheck/config.toml config dump > /tmp/before 2>/tmp/e1; echo "before rc=$?"
+          printf "version = 3\n\n[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]\n  runtime_type = \"io.containerd.runsc.v1\"\n" > $T/conf.d/99-gvisor.toml
+          chroot /host /usr/local/bin/containerd --config /tmp/gvisor-precheck/config.toml config dump > /tmp/after 2>/tmp/e2; echo "after rc=$?"; tail -3 /tmp/e2
+          echo "--- diff"; diff /tmp/before /tmp/after
+          echo "--- counts before/after"; grep -c SystemdCgroup /tmp/before /tmp/after; grep -n 'SystemdCgroup\|config_path\|sandbox = ' /tmp/after
+  volumes:
+    - name: host
+      hostPath:
+        path: /

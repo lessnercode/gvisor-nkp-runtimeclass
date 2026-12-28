@@ -1,0 +1,53 @@
+# Same pod twice: normal runtime and gVisor.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: demo-normal
+  namespace: gvisor-demo
+  labels:
+    app: gvisor-demo
+spec:
+  nodeSelector:
+    node.cluster.x-k8s.io/gvisor: "true"
+  tolerations:
+    - key: sandbox.nutanix.io/gvisor
+      operator: Exists
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: demo
+      image: docker.io/library/busybox:1.37.0
+      command: [sh, -c, "mkdir -p /www && hostname > /www/index.html && exec httpd -f -p 8080 -h /www"]
+      resources:
+        requests:
+          cpu: 50m
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: demo-gvisor
+  namespace: gvisor-demo
+  labels:
+    app: gvisor-demo
+spec:
+  runtimeClassName: gvisor
+  nodeSelector:
+    node.cluster.x-k8s.io/gvisor: "true"
+  tolerations:
+    - key: sandbox.nutanix.io/gvisor
+      operator: Exists
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: demo
+      image: docker.io/library/busybox:1.37.0
+      command: [sh, -c, "mkdir -p /www && hostname > /www/index.html && exec httpd -f -p 8080 -h /www"]
+      resources:
+        requests:
+          cpu: 50m
+          memory: 32Mi
+        limits:
+          memory: 64Mi

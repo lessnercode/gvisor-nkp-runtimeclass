@@ -1,0 +1,88 @@
+# OpenCode under gVisor, allowed to reach only the in-cluster NAI gateway, an external NAI server and cluster DNS.
+# Needs Secret agent-model (MODEL_URL, MODEL_NAME, MODEL_KEY), ConfigMap agent-demo (run.sh), and /tools/opencode and /tools/rg copied in, since the pod has no internet.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-nai-only
+  namespace: gvisor-demo
+spec:
+  podSelector:
+    matchLabels:
+      agent: nai
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to: # the NAI load balancer address resolves to this pod inside the cluster
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envoy-gateway-system
+          podSelector:
+            matchLabels:
+              gateway.envoyproxy.io/owning-gateway-name: nai-ingress-gateway
+      ports:
+        - port: 10443
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: "<NAI_SERVER_IP>/32" # external NAI server, replace with your server CIDR
+      ports:
+        - port: 443
+          protocol: TCP
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: agent-nai
+  namespace: gvisor-demo
+  labels:
+    agent: nai
+spec:
+  runtimeClassName: gvisor
+  nodeSelector:
+    node.cluster.x-k8s.io/gvisor: "true"
+  tolerations:
+    - key: sandbox.nutanix.io/gvisor
+      operator: Exists
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: agent
+      image: docker.io/library/python:3.13-bookworm
+      command: [sleep, infinity]
+      # If your NAI server sends an incomplete TLS chain, mount the CA bundle and set NODE_EXTRA_CA_CERTS to its path.
+      env:
+        - name: PATH
+          value: "/tools:/usr/local/bin:/usr/bin:/bin"
+      envFrom:
+        - secretRef:
+            name: agent-model
+      volumeMounts:
+        - name: tools
+          mountPath: /tools
+        - name: demo
+          mountPath: /demo
+      resources:
+        requests:
+          cpu: 250m
+          memory: 1Gi
+        limits:
+          memory: 3Gi
+  volumes:
+    - name: tools
+      emptyDir: {}
+    - name: demo
+      configMap:
+        name: agent-demo
